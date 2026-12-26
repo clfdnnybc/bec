@@ -2339,6 +2339,69 @@ local function waitForNodeCompletion(activeFieldStrength, acceptedOrderCount)
   end
 end
 
+-- Fast orders can finish on the nodes while the entangler is still converting
+-- the order fluids. synthesis-active also enables the entangler (busy signal),
+-- so it must stay high until the entangler fluid cache is drained; otherwise
+-- the entangler is switched off with fluid left in its cache and the idle
+-- stock refill waits for it forever.
+local function waitForOrderFluidConversion()
+  local refill = config.refill or {}
+  local timeout = refill.conversionTimeout or config.timings.condensateWaitTimeout
+  local fluidTotal = readFluidCacheTotal()
+  local entanglerActive = readEntanglerActivity()
+  if fluidTotal <= 0 and not entanglerActive then return end
+
+  log("INFO", "order fluids still converting; keeping synthesis-active enabled until entangler cache is empty")
+  uiPhase("RUNNING", "Waiting for order fluids to finish converting")
+  local started = now()
+  local lastProgress = started
+  local lastStatus = -math.huge
+  local lastFluidTotal = fluidTotal
+  local lastStoredTotal = sumValues(getStoredCondensate())
+  local idleSince
+  while true do
+    fluidTotal = readFluidCacheTotal()
+    local storedTotal = sumValues(getStoredCondensate())
+    if fluidTotal < lastFluidTotal or storedTotal > lastStoredTotal then
+      lastProgress = now()
+    end
+    lastFluidTotal = fluidTotal
+    lastStoredTotal = storedTotal
+    entanglerActive = readEntanglerActivity()
+    if entanglerActive then lastProgress = now() end
+
+    if fluidTotal <= 0 then
+      if entanglerActive then
+        idleSince = nil
+      else
+        idleSince = idleSince or now()
+        if now() - idleSince >= config.timings.emptySettle then return end
+      end
+    else
+      idleSince = nil
+      if not entanglerActive and now() - lastProgress > timeout then
+        fail(string.format(
+          "order fluid conversion timed out: fluid-cache=%s stored=%s entangler=%s",
+          formatInteger(fluidTotal),
+          formatInteger(storedTotal),
+          entanglerActive and "running" or "idle"
+        ))
+      end
+    end
+
+    if now() - lastStatus >= config.timings.statusInterval then
+      log("INFO", string.format(
+        "waiting for order fluid conversion: fluid-cache=%s stored=%s entangler=%s",
+        formatInteger(fluidTotal),
+        formatInteger(storedTotal),
+        entanglerActive and "running" or "idle"
+      ))
+      lastStatus = now()
+    end
+    os.sleep(config.timings.poll)
+  end
+end
+
 local function processOrder(snapshot)
   local orderCount, fingerprint, divisor = getOrderCount(snapshot.items)
   local required = getRequiredCondensate(snapshot.fluids)
@@ -2405,7 +2468,10 @@ local function processOrder(snapshot)
   setNodeNetwork(false)
   setMachinesAllowed(false)
   setOrderFluidTransfer(false)
-  if not nextSnapshot then setSynthesisActive(false) end
+  if not nextSnapshot then
+    waitForOrderFluidConversion()
+    setSynthesisActive(false)
+  end
   if nextSnapshot then
     log("INFO", "item cache empty and all nodes idle; next-order fluids prefetched")
   else
